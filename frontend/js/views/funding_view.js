@@ -56,14 +56,26 @@ window.FundingView = {
     <div class="panel">
       <h3>费率台账</h3>
       <table>
-        <thead><tr><th>编码</th><th>快照</th><th>簿</th><th>仓位</th><th>支付</th><th>状态</th></tr></thead>
+        <thead><tr><th>编码</th><th>快照</th><th>簿</th><th>簿状态</th><th>仓位</th><th>支付</th><th>口径</th><th>状态</th></tr></thead>
         <tbody>
           <tr v-for="r in ledgers" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.snapshot_id }}</td><td>{{ r.sleeve_id }}</td>
-            <td>{{ r.position_qty }}</td><td>{{ r.payment }}</td><td>{{ r.status }}</td>
+            <td>
+              <span class="tag" :class="r.sleeve_status==='frozen'?'warn':(r.sleeve_status==='active'?'ok':'')">{{ r.sleeve_status }}</span>
+            </td>
+            <td>{{ r.position_qty }}</td><td>{{ r.payment }}</td>
+            <td>
+              <!-- basispad-bugfix-11：冻结簿支付只进影子台账，禁止假绿 -->
+              <span v-if="r.formal" class="tag ok">正式已计提</span>
+              <span v-else class="tag bad">影子·禁计提（frozen）</span>
+            </td>
+            <td>
+              <span :class="r.formal ? 'tag ok' : 'tag warn'">{{ r.status }}</span>
+            </td>
           </tr>
         </tbody>
       </table>
+      <p class="meta">frozen 策略簿禁止费率计提入账：其支付仅作影子口径展示，正式 funding ledger 零增、已实现盈亏零改。</p>
     </div>
   </div>`
 };

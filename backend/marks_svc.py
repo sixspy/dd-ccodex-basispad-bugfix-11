@@ -61,11 +61,17 @@ def upsert_mark(body: MarkBody, user=Depends(require_roles("admin", "trader"))):
 def mtm_report(user=Depends(current_user)):
     with connect() as conn:
         out = []
-        for p in conn.execute("SELECT * FROM positions WHERE qty != 0").fetchall():
+        # basispad-bugfix-11：盯市联查簿状态，冻结簿仓位口径必须可识别，
+        # 其费率支付只进影子台账，formal_funding 不得为真。
+        for p in conn.execute(
+            "SELECT p.*, s.status AS sleeve_status FROM positions p"
+            " JOIN sleeves s ON s.id=p.sleeve_id WHERE p.qty != 0"
+        ).fetchall():
             mark = conn.execute(
                 "SELECT mark FROM mark_prices WHERE instrument_id=?", (p["instrument_id"],)
             ).fetchone()
             m = mark["mark"] if mark else p["avg_entry"]
+            sleeve_status = p["sleeve_status"]
             out.append(
                 {
                     "sleeve_id": p["sleeve_id"],
@@ -74,6 +80,8 @@ def mtm_report(user=Depends(current_user)):
                     "avg_entry": p["avg_entry"],
                     "mark": m,
                     "upnl": unrealized_pnl(p["qty"], p["avg_entry"], m),
+                    "sleeve_status": sleeve_status,
+                    "formal_funding": sleeve_status != "frozen",
                 }
             )
         return out

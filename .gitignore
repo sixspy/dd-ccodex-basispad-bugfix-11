@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 测试与运行期数据库（含 WAL 旁路文件）
+data/test_*.db
+data/test_*.db-wal
+data/test_*.db-shm
+.pytest_cache/

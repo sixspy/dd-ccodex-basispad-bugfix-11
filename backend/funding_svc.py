@@ -38,14 +38,23 @@ def list_snapshots(status: str | None = None, user=Depends(current_user)):
 
 @router.get("/ledgers")
 def list_ledgers(snapshot_id: int | None = None, user=Depends(current_user)):
-    sql = "SELECT * FROM funding_ledgers WHERE 1=1"
+    # basispad-bugfix-11（乙路径）：台账行联查策略簿状态，冻结簿支付只算
+    # 影子口径（formal=False），禁止在费率页冒充正式已计提（假绿）。
+    sql = (
+        "SELECT fl.*, s.status AS sleeve_status,"
+        " CASE WHEN s.status='frozen' THEN 0 ELSE 1 END AS formal"
+        " FROM funding_ledgers fl JOIN sleeves s ON s.id=fl.sleeve_id WHERE 1=1"
+    )
     args: list = []
     if snapshot_id:
-        sql += " AND snapshot_id=?"
+        sql += " AND fl.snapshot_id=?"
         args.append(snapshot_id)
-    sql += " ORDER BY id DESC"
+    sql += " ORDER BY fl.id DESC"
     with connect() as conn:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+        for r in rows:
+            r["formal"] = bool(r["formal"])
+        return rows
 
 
 @router.post("/snapshots")
@@ -75,11 +84,30 @@ def create_snapshot(body: SnapshotBody, user=Depends(require_roles("admin", "tra
 
 @router.post("/snapshots/{sid}/accrue")
 def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
-    """正式计提：同事务写 ledger；与影子路径互斥由题面择一。"""
+    """正式计提：同事务写 ledger；与影子路径互斥由题面择一。
+
+    basispad-bugfix-11 冻结修锚（甲路径）：frozen 策略簿禁止费率计提
+    入账——计提循环整笔拒写冻结簿，该簿 funding_ledgers 正式零增、
+    positions.realized_pnl 正式零改；仅 active（非 frozen）簿入账。
+    乙路径（影子台账）在旁路/前端口径处理，两条路径不得混用。
+    """
     assert_writable_role(user["role"])
     resource = f"funding:{sid}"
     with connect() as conn:
-        acquire_lock(conn, resource, user["username"], "accrue")
+        # 「冻结簿计提互斥」：写口先抢资源锁，并发双请求只许一成一败
+        try:
+            acquire_lock(conn, resource, user["username"], "accrue")
+        except HTTPException:
+            # 败方只争用痕：不写任何正式账，仅留一条争用审计。
+            # 胜方此刻可能正占着写事务，审计 INSERT 会拿不到写锁——
+            # 容错降级，绝不能把干净的抢锁 409 崩成 500。
+            try:
+                audit(conn, user["username"], "accrue_contend", "funding_snapshot", sid,
+                      f"contend locked resource={resource}")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+            raise
         try:
             snap = conn.execute("SELECT * FROM funding_snapshots WHERE id=?", (sid,)).fetchone()
             if not snap:
@@ -90,16 +118,20 @@ def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
             conflict = conn.execute(
                 "SELECT 1 FROM settle_batches WHERE official=1 AND status='official'"
             ).fetchone()
+            # 簿状态与计提写口冻结门禁联查：一次取出仓位与簿状态，跨表剔账
             positions = conn.execute(
-                "SELECT * FROM positions WHERE instrument_id=? AND qty != 0",
+                "SELECT p.*, s.status AS sleeve_status"
+                " FROM positions p JOIN sleeves s ON s.id = p.sleeve_id"
+                " WHERE p.instrument_id=? AND p.qty != 0",
                 (snap["instrument_id"],),
             ).fetchall()
             now = time.time()
             created = []
+            skipped_frozen = []
             for i, p in enumerate(positions, start=1):
-                sl = conn.execute("SELECT status FROM sleeves WHERE id=?", (p["sleeve_id"],)).fetchone()
-                # BUGFIX-11 埋雷：计提循环未跳过 frozen 策略簿
-                if sl and sl["status"] == "frozen" and False:
+                # basispad-bugfix-11：frozen 簿整笔拒写，正式 ledger 零增、已实现零改
+                if p["sleeve_status"] == "frozen":
+                    skipped_frozen.append(p["sleeve_id"])
                     continue
                 pay = funding_payment(p["qty"], snap["rate"], snap["mark_price"])
                 code = f"FLG-{sid}-{i:03d}"
@@ -108,7 +140,7 @@ def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
                     " VALUES(?,?,?,?,?,?,?,?)",
                     (code, sid, p["sleeve_id"], p["instrument_id"], p["qty"], pay, "accrued", now),
                 )
-                # 记入已实现（费率）
+                # 记入已实现（费率）——仅非冻结簿
                 conn.execute(
                     "UPDATE positions SET realized_pnl = realized_pnl + ?, updated_at=? WHERE id=?",
                     (pay, now, p["id"]),
@@ -117,9 +149,17 @@ def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
             conn.execute(
                 "UPDATE funding_snapshots SET status='accrued' WHERE id=?", (sid,)
             )
-            audit(conn, user["username"], "accrue", "funding_snapshot", sid, f"rows={len(created)}")
+            audit(
+                conn, user["username"], "accrue", "funding_snapshot", sid,
+                f"rows={len(created)} skipped_frozen={skipped_frozen}",
+            )
             conn.commit()
-            return {"ok": True, "ledgers": created, "conflict_hint": bool(conflict)}
+            return {
+                "ok": True,
+                "ledgers": created,
+                "skipped_frozen": skipped_frozen,
+                "conflict_hint": bool(conflict),
+            }
         finally:
             release_lock(conn, resource, user["username"])
             conn.commit()

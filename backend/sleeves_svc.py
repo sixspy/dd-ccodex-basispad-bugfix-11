@@ -43,7 +43,8 @@ def list_sleeves(status: str | None = None, user=Depends(current_user)):
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
 
-# BUGFIX-11 埋雷：冻结簿计提仍标已入账假绿
+# basispad-bugfix-11：冻结簿详情显式标注禁费率计提，正式费率账独立计数，
+# 杜绝把影子/历史支付当成已计提假绿。
 @router.get("/{sid}")
 def get_sleeve(sid: int, user=Depends(current_user)):
     with connect() as conn:
@@ -57,7 +58,18 @@ def get_sleeve(sid: int, user=Depends(current_user)):
         margin = row_to_dict(
             conn.execute("SELECT * FROM margin_states WHERE sleeve_id=?", (sid,)).fetchone()
         )
-        return {**dict(row), "positions": positions, "margin": margin}
+        # 冻结簿的费率行不属正式计提口径，正式计数须跨表剔账
+        formal_funding = conn.execute(
+            "SELECT COUNT(*) c FROM funding_ledgers fl JOIN sleeves s ON s.id=fl.sleeve_id"
+            " WHERE fl.sleeve_id=? AND s.status!='frozen'",
+            (sid,),
+        ).fetchone()["c"]
+        data = dict(row)
+        data["positions"] = positions
+        data["margin"] = margin
+        data["accrue_blocked"] = data["status"] == "frozen"
+        data["formal_funding_ledgers"] = 0 if data["status"] == "frozen" else formal_funding
+        return data
 
 
 @router.post("")
